@@ -2,7 +2,7 @@
 
 The professor's scripts are stored unmodified in `deploy/course-base/`.
 Every adapted copy placed in `deploy/` must be listed here: file, changed
-line(s), reason, and the related requirement.
+lines, reason, and the related requirement.
 
 ## Applied changes
 
