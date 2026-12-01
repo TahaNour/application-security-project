@@ -1,0 +1,44 @@
+# Weekly watermark bench (C-S3.1, owner: C).
+#
+# Runs the full campaign of traceit-bench (30 images x 10 keys x 9 attacks) and the
+# Tardos reference simulation, then publishes the reports as an artifact.
+# The job fails when a roadmap target is missed (PSNR >= 40 dB, SSIM >= 0.98,
+# recovery >= 95 % (90 % for the median filter), false positives <= 1 %).
+# It is separate from ci.yml so that the required checks of main stay fast.
+name: bench
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'   # every Monday at 03:00 UTC
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+jobs:
+  watermark-bench:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '25', cache: maven }
+      - name: Build the hiding engine and the bench
+        run: mvn -B -pl traceit-bench -am package -DskipTests
+      - name: Run the bench (fails if a target is missed)
+        run: |
+          java -cp traceit-bench/target/classes:traceit-hiding/target/classes \
+               tn.supcom.traceit.bench.BenchRunner --images 30 --keys 10 \
+               --out traceit-bench/target/bench --strict
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.13' }
+      - name: Tardos reference simulation
+        run: |
+          python -m pip install --quiet numpy
+          python -I traceit-bench/tardos/tardos_sim.py --out traceit-bench/target/bench/tardos-results.json
+      - name: Publish the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-report
+          path: traceit-bench/target/bench/
+          if-no-files-found: warn
