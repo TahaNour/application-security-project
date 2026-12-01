@@ -18,9 +18,11 @@ accusation threshold Z with a Monte-Carlo calibration:
     collusion strategies that respect the marking assumption.
 
 eps1 = 1e-3 PER USER still means that, with ~100 users, about 1 - (1 - 1e-3)^97 = 9 %
-of campaigns accuse at least one innocent. The script therefore also computes a
-CAMPAIGN-WIDE threshold Z_campaign for eps1 / n per user (union bound: at most eps1 for the
-whole campaign). Its tail quantile is beyond what 100 000 draws can estimate, so it uses
+of campaigns accuse at least one innocent. The team's documents mean eps1 per CAMPAIGN:
+the code length of the cahier des charges, l = ceil(pi^2 c0^2 ln(n / eps1)) = 1023, and
+the verification of SEC-FING-03 ("1 000 enquetes d'innocents -> aucune accusation").
+The script therefore also computes the CAMPAIGN-WIDE threshold Z_campaign for eps1 / n
+per user (union bound: at most eps1 for the whole campaign); it is the one to use. Its tail quantile is beyond what 100 000 draws can estimate, so it uses
 the Gaussian approximation N(0, m) with a 10 % safety margin, checked on the hold-out set.
 
 Usage:  python tardos_sim.py [--m 1024] [--c 3] [--n 100] [--eps 1e-3]

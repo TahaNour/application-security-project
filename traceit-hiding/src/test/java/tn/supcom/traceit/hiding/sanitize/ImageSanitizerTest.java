@@ -91,6 +91,31 @@ class ImageSanitizerTest {
     }
 
     @Test
+    void secFich02FiftyThousandSquaredPngIsRejectedAndTheHeapStaysStable() throws IOException {
+        // Header of a 50 000 x 50 000 grey PNG (2.5 Gpx) followed by a short, valid IDAT:
+        // the dimensions alone must stop it, the pixel data is never read.
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[] {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A});
+        writeChunk(out, "IHDR", ByteBuffer.allocate(13).putInt(50_000).putInt(50_000)
+                .put((byte) 8).put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0).array());
+        ByteArrayOutputStream idat = new ByteArrayOutputStream();
+        try (DeflaterOutputStream z = new DeflaterOutputStream(idat)) {
+            z.write(new byte[50_001]); // first row only
+        }
+        writeChunk(out, "IDAT", idat.toByteArray());
+        writeChunk(out, "IEND", new byte[0]);
+        byte[] bomb = out.toByteArray();
+
+        Runtime rt = Runtime.getRuntime();
+        long before = rt.totalMemory() - rt.freeMemory();
+        for (int i = 0; i < 20; i++) {
+            assertEquals(413, assertThrows(ImageRejectedException.class, () -> sanitizer.sanitize(bomb, "b.png")).status());
+        }
+        long grown = (rt.totalMemory() - rt.freeMemory()) - before;
+        assertTrue(grown < 64L * 1024 * 1024, "heap grew by " + grown + " bytes");
+    }
+
+    @Test
     void uploadAboveTenMegabytesIsRejectedWhileReading() {
         byte[] big = new byte[ImageSanitizer.MAX_BYTES + 1];
         ImageRejectedException e = assertThrows(ImageRejectedException.class,

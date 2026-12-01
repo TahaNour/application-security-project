@@ -29,7 +29,8 @@ import java.util.Optional;
  *   <li>LSB MATCHING, not LSB replacement: when the LSB differs, the sample is moved by
  *       +1 or -1 at random. Plain replacement creates "pairs of values" artefacts that
  *       the chi-square attack detects; matching does not;</li>
- *   <li>rate at most {@value #MAX_BITS_PER_PIXEL} bit per pixel.</li>
+ *   <li>rate at most {@value #MAX_BITS_PER_PIXEL} bit per pixel, message at most
+ *       {@value #MAX_MESSAGE_BYTES} bytes, cover at least 512 x 512 (SEC-STEG-01/02).</li>
  * </ul>
  * Frame embedded: [length of IV + ciphertext, 4 bytes][IV, 12 bytes][ciphertext + tag].
  * The stego image must be stored as PNG.
@@ -38,6 +39,9 @@ import java.util.Optional;
 public class LsbMatchingStego {
 
     public static final double MAX_BITS_PER_PIXEL = 0.10;
+    /** SEC-STEG-02: message of at most 4 096 bytes, cover of at least 512 x 512. */
+    public static final int MAX_MESSAGE_BYTES = 4096;
+    public static final int MIN_COVER_SIDE = 512;
     private static final int IV_LENGTH = 12;
     private static final int TAG_BITS = 128;
     private static final int HEADER = 4;
@@ -58,8 +62,11 @@ public class LsbMatchingStego {
         requireKey(key);
         int w = cover.getWidth();
         int h = cover.getHeight();
-        if (message.length > capacityBytes(w, h)) {
-            throw new IllegalArgumentException("message larger than the cover capacity");
+        if (w < MIN_COVER_SIDE || h < MIN_COVER_SIDE) {
+            throw new IllegalArgumentException("cover smaller than 512 x 512");
+        }
+        if (message.length > MAX_MESSAGE_BYTES || message.length > capacityBytes(w, h)) {
+            throw new IllegalArgumentException("message larger than allowed or than the cover capacity");
         }
         byte[] iv = new byte[IV_LENGTH];
         random.nextBytes(iv);

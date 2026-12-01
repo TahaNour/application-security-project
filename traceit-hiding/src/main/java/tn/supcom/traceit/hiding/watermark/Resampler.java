@@ -1,13 +1,10 @@
 package tn.supcom.traceit.hiding.watermark;
 
 /**
- * Separable resampling of a luminance plane, used to reach the "canonical" grid of the
- * scale-robust watermark layer.
- *
- * Down-sampling uses exact area averaging (box filter, each output sample is the mean of
- * the input area it covers, fractional pixels weighted by their overlap); up-sampling
- * uses bilinear interpolation. {@link #spread} applies the scaled transpose, which is the
- * (near) right-inverse used to push a canonical correction back to native pixels.
+ * Separable resampling of one image plane, used by {@link Registration} and
+ * {@link PerceptualHash}. Down-sampling uses exact area averaging (each output sample is
+ * the mean of the input area it covers, fractional pixels weighted by their overlap);
+ * up-sampling uses bilinear interpolation.
  */
 final class Resampler {
 
@@ -62,45 +59,6 @@ final class Resampler {
             }
         }
         return out;
-    }
-
-    /**
-     * Adds (inW/outW) (inH/outH) D^T {@code canonical} to {@code nativePlane}, D being
-     * {@link #apply}. For an integer ratio and area averaging, D of the result is
-     * exactly the canonical correction; otherwise it is close and the caller iterates.
-     */
-    void spread(float[] canonical, float[] nativePlane) {
-        int inW = x.inSize;
-        int outW = x.outSize;
-        int inH = y.inSize;
-        int outH = y.outSize;
-        float sx = (float) inW / outW;
-        float sy = (float) inH / outH;
-        float[] cols = new float[outH * inW]; // undo the horizontal pass
-        for (int i = 0; i < outH; i++) {
-            for (int j = 0; j < outW; j++) {
-                float v = canonical[i * outW + j];
-                if (v == 0) {
-                    continue;
-                }
-                int[] idx = x.index[j];
-                float[] wt = x.weight[j];
-                for (int k = 0; k < idx.length; k++) {
-                    cols[i * inW + idx[k]] += sx * wt[k] * v;
-                }
-            }
-        }
-        for (int i = 0; i < outH; i++) { // undo the vertical pass
-            int[] idx = y.index[i];
-            float[] wt = y.weight[i];
-            for (int k = 0; k < idx.length; k++) {
-                float weight = sy * wt[k];
-                int dst = idx[k] * inW;
-                for (int j = 0; j < inW; j++) {
-                    nativePlane[dst + j] += weight * cols[i * inW + j];
-                }
-            }
-        }
     }
 
     private static Axis axis(int in, int out) {

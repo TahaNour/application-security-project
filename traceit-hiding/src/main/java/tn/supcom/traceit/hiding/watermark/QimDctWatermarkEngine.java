@@ -11,7 +11,9 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
- * Robust, blind, keyed watermark: DCT 8x8 + QIM + BCH(127,64) (C-S2.1, SEC-MARK-01).
+ * Robust, blind, keyed watermark W-03 (C-S2.1, SEC-MARK-01): DCT 8x8 on the luminance,
+ * QIM with DELTA = 24 on coefficient (2,3), 64 bits coded BCH(127,64), blocks permuted
+ * by K_wm. Coefficient (3,2) is left free for the Tardos fingerprint (SEC-FING-02).
  *
  * <h2>Message</h2>
  * 64 bits = 48-bit work id + CRC-16 ({@link WatermarkPayload}), encoded with BCH(127,64)
@@ -19,62 +21,50 @@ import java.util.OptionalLong;
  * weighted vote (sum of soft decisions). If BCH fails or the CRC is wrong,
  * {@link #extract} returns {@code Optional.empty()} ("undetermined"), never a guess.
  *
- * <h2>Embedding one bit in one block</h2>
- * Luminance Y = 0.299 R + 0.587 G + 0.114 B (BT.601). One DCT coefficient c of the block
- * is quantised with QIM, step DELTA: bit 0 on the lattice DELTA k, bit 1 on DELTA k + DELTA/2.
- * Extraction picks the nearest lattice, without the original image. The change of Y is
- * added equally to R, G and B (chrominance unchanged), then rounded and clamped.
- * DELTA = 24 (native layer) is the robustness / invisibility trade-off: the largest
- * change of c is 12, the largest pixel change 12 x 0.25 = 3 grey levels. The canonical
- * layer uses DELTA = 12. With both layers: about 47 dB PSNR and 0.98+ SSIM.
- * It is also twice the JPEG quality-75 step of coefficient (2,3) (24 x 50 % = 12), so on
- * an aligned grid JPEG 75 maps lattice points onto themselves.
+ * <h2>One bit in one block</h2>
+ * Y = 0.299 R + 0.587 G + 0.114 B (BT.601). Coefficient c = DCT(2,3) of the block is
+ * quantised with QIM: bit 0 on the lattice 24k, bit 1 on 24k + 12. Extraction picks the
+ * nearest lattice without the original (blind). The change of Y is added equally to
+ * R, G and B (chrominance unchanged), then rounded and clamped. DELTA = 24 is the
+ * robustness/invisibility trade-off: the largest change of c is 12, so of a pixel
+ * 12 x 0.25 = 3 grey levels; it is also twice the JPEG quality-75 step of (2,3)
+ * (24 x 50 % = 12), so on an aligned grid JPEG 75 maps lattice points onto themselves.
  *
- * <h2>Two layers carrying the same codeword</h2>
- * <ul>
- *   <li><b>Native layer</b>: coefficient (2,3) of the 8x8 blocks of the image itself,
- *       blocks grouped in 12x12-block tiles. Robust to JPEG, noise, filtering and
- *       CROPPING: the extractor searches the pixel offset (64 candidates, ranked by how
- *       close the coefficients are to the lattice) and the tile offset (144 candidates,
- *       checked by BCH + CRC).</li>
- *   <li><b>Canonical layer</b>: coefficient (3,2) of the 8x8 blocks of the image
- *       resampled so that its short side is 256 px, in 16x16-block tiles. Robust to
- *       RESIZING (any uniform scale): the extractor resamples the suspect image to the
- *       same canonical grid, whatever its current size.</li>
- * </ul>
- * Inside a tile, the block-to-bit assignment is a Fisher-Yates permutation and each
- * block gets a keyed bit flip; both come from HMAC-SHA256 streams of the organisation
- * key K_wm ({@code KeyService.derive("watermark", orgId)}). Without the key the bits can
- * neither be read nor targeted.
+ * <h2>Keyed layout and blind synchronisation</h2>
+ * Blocks are grouped in 12x12-block tiles. Inside a tile the block-to-bit assignment is
+ * a Fisher-Yates permutation and each block gets a keyed bit flip, both drawn from
+ * HMAC-SHA256 streams of K_wm. The extractor searches the 8x8 grid offset (64
+ * candidates: (0, 0) first, then those where the coefficients sit closest to the lattice)
+ * and the tile offset (144 candidates, each checked by BCH + CRC): a CROP is handled
+ * blindly.
+ * A RESIZE is handled by flux D: the original is found by pHash and the suspect image is
+ * brought back to its geometry by {@link Registration} before extraction.
  *
  * <h2>Fail-closed embedding</h2>
- * After embedding, the result is extracted again; if the payload cannot be read back
- * (flat or saturated image), {@link WatermarkException} is thrown and no certificate
- * must be issued.
+ * The result is extracted again; if the payload cannot be read back,
+ * {@link WatermarkException} is thrown and no certificate must be issued.
  *
- * Out of scope: rotations above about 1 degree, aspect-ratio changes, print and scan.
+ * Out of scope (cahier des charges): rotations above 1 degree, warping, print and scan.
  */
 @ApplicationScoped
 public class QimDctWatermarkEngine implements WatermarkEngine {
 
     static final double DELTA = 24.0;
-    static final int CANONICAL_SHORT_SIDE = 256;
-    static final int MAX_ASPECT = 16;
-    static final int NATIVE_TILE = 12;
-    static final int CANONICAL_TILE = 16;
-    /** The native search looks at a centred window of at most this many pixels per side. */
+    static final int TILE = 12;
+    /** The search looks at a centred window of at most this many pixels per side. */
     static final int SEARCH_WINDOW = 1024;
-    /** Pixel offsets (out of 64) whose 144 tile offsets are tried. */
-    static final int CANDIDATE_OFFSETS = 3;
-    static final int CANONICAL_ITERATIONS = 3;
     /**
-     * QIM step of the canonical layer. That layer is read on a down-sampled (averaged)
-     * grid where JPEG and noise are already attenuated, so half the native step keeps
-     * every attack of the bench above target while keeping SSIM above 0.98.
+     * Grid offsets whose 144 tile offsets are tried: (0, 0) first (the image was not
+     * cropped), then the best-ranked others. JPEG's own 8x8 quantisation can make a wrong
+     * offset rank above the right one (measured at quality 80 to 90), so the ranking alone
+     * is not trusted.
      */
-    static final double CANONICAL_DELTA = 12.0;
+    static final int CANDIDATE_OFFSETS = 5;
     static final int PASSES = 2;
     public static final int MIN_SIDE = 128;
+    /** Coefficient (u = vertical, v = horizontal frequency) carrying the watermark. */
+    static final int U = 2;
+    static final int V = 3;
 
     @Override
     public BufferedImage embed(BufferedImage img, byte[] payload8Bytes, byte[] key) {
@@ -89,16 +79,21 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
             throw new IllegalArgumentException("image too small to be watermarked");
         }
         boolean[] codeword = Bch127.encode(WatermarkPayload.toLong(payload8Bytes));
-        Layer canonical = Layer.canonical(key);
-        Layer nativeLayer = Layer.nativeLayer(key);
+        Layout layout = new Layout(key);
 
         int[] argb = img.getRGB(0, 0, w, h, null, 0, w);
         // Pass 2 re-measures the rounded, clamped image and corrects what was lost.
         for (int pass = 0; pass < PASSES; pass++) {
             float[] before = luma(argb);
             float[] y = before.clone();
-            embedCanonical(y, w, h, codeword, canonical);
-            embedNative(y, w, h, codeword, nativeLayer);
+            for (int by = 0; by < h / 8; by++) {
+                for (int bx = 0; bx < w / 8; bx++) {
+                    int cell = layout.cell(bx, by);
+                    boolean bit = codeword[layout.cellBit[cell]] ^ layout.cellFlip[cell];
+                    double c = coefficient(y, w, bx * 8, by * 8);
+                    addBasis(y, w, bx * 8, by * 8, qim(c, bit) - c);
+                }
+            }
             for (int i = 0; i < argb.length; i++) {
                 float d = y[i] - before[i];
                 if (d != 0) {
@@ -125,49 +120,95 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
         }
         int w = img.getWidth();
         int h = img.getHeight();
-        float[] y = luma(img.getRGB(0, 0, w, h, null, 0, w));
-        Optional<byte[]> result = extractCanonical(y, w, h, Layer.canonical(key));
-        return result.isPresent() ? result : extractNative(y, w, h, Layer.nativeLayer(key));
+        return extract(luma(img.getRGB(0, 0, w, h, null, 0, w)), w, h, new Layout(key));
     }
 
-    // ---------------------------------------------------------------- native layer
-
-    private static void embedNative(float[] y, int w, int h, boolean[] codeword, Layer layer) {
-        for (int by = 0; by < h / 8; by++) {
-            for (int bx = 0; bx < w / 8; bx++) {
-                int cell = layer.cell(bx, by);
-                boolean bit = codeword[layer.cellBit[cell]] ^ layer.cellFlip[cell];
-                double c = layer.coefficient(y, w, bx * 8, by * 8);
-                layer.addBasis(y, w, bx * 8, by * 8, qim(c, bit, layer.delta) - c);
+    /**
+     * Informed reading (flux D, step 4), when the stored visual found by pHash is known and
+     * the suspect has been brought back to its geometry by {@link Registration}.
+     *
+     * Low-pass transformations (resizing, median filter, strong JPEG) shrink coefficient
+     * (2,3) by a gain g < 1, which moves it off the QIM lattice. The reference gives
+     * g = sum(c_suspect c_reference) / sum(c_reference^2), estimated per tile of 12x12
+     * blocks (the attenuation depends on the content); the suspect coefficients are
+     * divided by g, then decoded as usual. The bits still come from the suspect only: the
+     * reference never supplies the payload.
+     *
+     * @param reference the stored (marked) visual, same size as {@code suspect}
+     */
+    public Optional<byte[]> extractInformed(BufferedImage suspect, BufferedImage reference, byte[] key) {
+        requireKey(key);
+        int w = suspect.getWidth();
+        int h = suspect.getHeight();
+        if (reference.getWidth() != w || reference.getHeight() != h || w < 64 || h < 64) {
+            return Optional.empty();
+        }
+        float[] ys = luma(suspect.getRGB(0, 0, w, h, null, 0, w));
+        float[] yr = luma(reference.getRGB(0, 0, w, h, null, 0, w));
+        int nbx = w / 8;
+        int nby = h / 8;
+        double[] cs = new double[nbx * nby];
+        double[] cr = new double[nbx * nby];
+        for (int by = 0; by < nby; by++) {
+            for (int bx = 0; bx < nbx; bx++) {
+                cs[by * nbx + bx] = coefficient(ys, w, bx * 8, by * 8);
+                cr[by * nbx + bx] = coefficient(yr, w, bx * 8, by * 8);
             }
         }
+        Layout layout = new Layout(key);
+        double[] sums = new double[Bch127.N];
+        for (int ty = 0; ty < nby; ty += TILE) {
+            for (int tx = 0; tx < nbx; tx += TILE) {
+                double num = 0;
+                double den = 0;
+                for (int by = ty; by < Math.min(nby, ty + TILE); by++) {
+                    for (int bx = tx; bx < Math.min(nbx, tx + TILE); bx++) {
+                        num += cs[by * nbx + bx] * cr[by * nbx + bx];
+                        den += cr[by * nbx + bx] * cr[by * nbx + bx];
+                    }
+                }
+                double gain = den == 0 ? 1 : num / den;
+                if (gain < 0.2 || gain > 5) {
+                    continue; // this tile does not look like the reference: no vote
+                }
+                for (int by = ty; by < Math.min(nby, ty + TILE); by++) {
+                    for (int bx = tx; bx < Math.min(nbx, tx + TILE); bx++) {
+                        int cell = layout.cell(bx, by);
+                        double s = soft(cs[by * nbx + bx] / gain);
+                        sums[layout.cellBit[cell]] += layout.cellFlip[cell] ? -s : s;
+                    }
+                }
+            }
+        }
+        return decode(sums);
     }
 
-    /** Blind search over pixel offsets and tile offsets (robust to cropping). */
-    Optional<byte[]> extractNative(float[] y, int w, int h, Layer layer) {
+    /** Blind search over grid offsets and tile offsets. */
+    private static Optional<byte[]> extract(float[] y, int w, int h, Layout layout) {
         int ww = Math.min(w, SEARCH_WINDOW);
         int wh = Math.min(h, SEARCH_WINDOW);
         int x0 = (w - ww) / 2;
         int y0 = (h - wh) / 2;
         int hw = ww - 7;
-        int tile = layer.tile;
 
-        // Horizontal 8-tap pass once for every position; a block coefficient is then
-        // the 8-tap vertical combination of this plane.
+        // Horizontal 8-tap pass once for every position; a block coefficient is then the
+        // 8-tap vertical combination of this plane (the (2,3) basis is separable).
+        double[] colWeights = Dct8.C[V];
+        double[] rowWeights = Dct8.C[U];
         float[] horizontal = new float[wh * hw];
         for (int yy = 0; yy < wh; yy++) {
             int src = (y0 + yy) * w + x0;
             for (int xx = 0; xx < hw; xx++) {
                 double s = 0;
                 for (int c = 0; c < 8; c++) {
-                    s += layer.colWeights[c] * y[src + xx + c];
+                    s += colWeights[c] * y[src + xx + c];
                 }
                 horizontal[yy * hw + xx] = (float) s;
             }
         }
 
-        // Rank the 64 pixel offsets: on the right grid, coefficients sit on multiples of
-        // DELTA / 2, so cos(2 pi c / (DELTA / 2)) averages close to 1.
+        // Rank the 64 grid offsets: on the right grid, coefficients sit on multiples of
+        // DELTA / 2, so cos(2 pi c / (DELTA / 2)) averages close to 1 (0 elsewhere).
         double[] concentration = new double[64];
         for (int dy = 0; dy < 8; dy++) {
             for (int dx = 0; dx < 8; dx++) {
@@ -176,8 +217,8 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
                 double sum = 0;
                 for (int j = 0; j < nby; j++) {
                     for (int i = 0; i < nbx; i++) {
-                        double c = verticalTap(horizontal, hw, dx + 8 * i, dy + 8 * j, layer.rowWeights);
-                        sum += Math.cos(2 * Math.PI * c / (layer.delta / 2));
+                        double c = verticalTap(horizontal, hw, dx + 8 * i, dy + 8 * j, rowWeights);
+                        sum += Math.cos(2 * Math.PI * c / (DELTA / 2));
                     }
                 }
                 concentration[dy * 8 + dx] = nbx * nby == 0 ? -1 : sum / (nbx * nby);
@@ -187,6 +228,7 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
         for (int k = 0; k < 64; k++) {
             order[k] = k;
         }
+        concentration[0] = Double.POSITIVE_INFINITY; // offset (0, 0) is always tried first
         Arrays.sort(order, (a, b) -> Double.compare(concentration[b], concentration[a]));
 
         for (int candidate = 0; candidate < CANDIDATE_OFFSETS; candidate++) {
@@ -196,21 +238,21 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
             int nby = (wh - dy) / 8;
             // Soft decisions summed per observed tile position; a tile offset only
             // relabels these groups, so the 144 hypotheses cost 144 x 144 additions.
-            double[] group = new double[tile * tile];
+            double[] group = new double[TILE * TILE];
             for (int j = 0; j < nby; j++) {
                 for (int i = 0; i < nbx; i++) {
-                    double c = verticalTap(horizontal, hw, dx + 8 * i, dy + 8 * j, layer.rowWeights);
-                    group[(j % tile) * tile + (i % tile)] += soft(c, layer.delta);
+                    double c = verticalTap(horizontal, hw, dx + 8 * i, dy + 8 * j, rowWeights);
+                    group[(j % TILE) * TILE + (i % TILE)] += soft(c);
                 }
             }
-            for (int ty = 0; ty < tile; ty++) {
-                for (int tx = 0; tx < tile; tx++) {
+            for (int ty = 0; ty < TILE; ty++) {
+                for (int tx = 0; tx < TILE; tx++) {
                     double[] sums = new double[Bch127.N];
-                    for (int pj = 0; pj < tile; pj++) {
-                        for (int pi = 0; pi < tile; pi++) {
-                            int cell = ((pj + ty) % tile) * tile + (pi + tx) % tile;
-                            double v = group[pj * tile + pi];
-                            sums[layer.cellBit[cell]] += layer.cellFlip[cell] ? -v : v;
+                    for (int pj = 0; pj < TILE; pj++) {
+                        for (int pi = 0; pi < TILE; pi++) {
+                            int cell = ((pj + ty) % TILE) * TILE + (pi + tx) % TILE;
+                            double v = group[pj * TILE + pi];
+                            sums[layout.cellBit[cell]] += layout.cellFlip[cell] ? -v : v;
                         }
                     }
                     Optional<byte[]> decoded = decode(sums);
@@ -231,88 +273,42 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
         return s;
     }
 
-    // ------------------------------------------------------------- canonical layer
-
-    private static void embedCanonical(float[] y, int w, int h, boolean[] codeword, Layer layer) {
-        int[] size = canonicalSize(w, h);
-        int cw = size[0];
-        int ch = size[1];
-        Resampler resampler = new Resampler(w, h, cw, ch);
-        int nbx = cw / 8;
-        int nby = ch / 8;
-        float[] yc = resampler.apply(y);
-        double[] target = new double[nbx * nby];
-        for (int by = 0; by < nby; by++) {
-            for (int bx = 0; bx < nbx; bx++) {
-                int cell = layer.cell(bx, by);
-                boolean bit = codeword[layer.cellBit[cell]] ^ layer.cellFlip[cell];
-                target[by * nbx + bx] = qim(layer.coefficient(yc, cw, bx * 8, by * 8), bit, layer.delta);
+    /** DCT coefficient (2,3) of the 8x8 block at (x0, y0). */
+    static double coefficient(float[] plane, int stride, int x0, int y0) {
+        double s = 0;
+        for (int r = 0; r < 8; r++) {
+            double row = 0;
+            int base = (y0 + r) * stride + x0;
+            for (int c = 0; c < 8; c++) {
+                row += Dct8.C[V][c] * plane[base + c];
             }
+            s += Dct8.C[U][r] * row;
         }
-        for (int iteration = 0; iteration < CANONICAL_ITERATIONS; iteration++) {
-            if (iteration > 0) {
-                yc = resampler.apply(y);
-            }
-            float[] correction = new float[cw * ch];
-            boolean changed = false;
-            for (int by = 0; by < nby; by++) {
-                for (int bx = 0; bx < nbx; bx++) {
-                    double error = target[by * nbx + bx] - layer.coefficient(yc, cw, bx * 8, by * 8);
-                    if (Math.abs(error) > 0.05) {
-                        layer.addBasis(correction, cw, bx * 8, by * 8, error);
-                        changed = true;
-                    }
-                }
-            }
-            if (!changed) {
-                break;
-            }
-            resampler.spread(correction, y);
-        }
+        return s;
     }
 
-    /** Resamples to the canonical grid and decodes (robust to resizing). */
-    Optional<byte[]> extractCanonical(float[] y, int w, int h, Layer layer) {
-        int[] size = canonicalSize(w, h);
-        int cw = size[0];
-        int ch = size[1];
-        float[] yc = new Resampler(w, h, cw, ch).apply(y);
-        double[] sums = new double[Bch127.N];
-        for (int by = 0; by < ch / 8; by++) {
-            for (int bx = 0; bx < cw / 8; bx++) {
-                int cell = layer.cell(bx, by);
-                double s = soft(layer.coefficient(yc, cw, bx * 8, by * 8), layer.delta);
-                sums[layer.cellBit[cell]] += layer.cellFlip[cell] ? -s : s;
+    /** Changes coefficient (2,3) of the block by {@code amount} (orthonormal basis). */
+    static void addBasis(float[] plane, int stride, int x0, int y0, double amount) {
+        for (int r = 0; r < 8; r++) {
+            int base = (y0 + r) * stride + x0;
+            double rowAmount = amount * Dct8.C[U][r];
+            for (int c = 0; c < 8; c++) {
+                plane[base + c] += (float) (rowAmount * Dct8.C[V][c]);
             }
         }
-        return decode(sums);
     }
-
-    /** Canonical size: short side 256 px, aspect ratio kept (bounded to 16:1). */
-    static int[] canonicalSize(int w, int h) {
-        int shortSide = CANONICAL_SHORT_SIDE;
-        int longSide;
-        if (w <= h) {
-            longSide = (int) Math.min((long) shortSide * MAX_ASPECT, Math.round((double) shortSide * h / w));
-            return new int[] {shortSide, longSide};
-        }
-        longSide = (int) Math.min((long) shortSide * MAX_ASPECT, Math.round((double) shortSide * w / h));
-        return new int[] {longSide, shortSide};
-    }
-
-    // ---------------------------------------------------------------- shared parts
 
     /** QIM: nearest point of the lattice DELTA*k (bit 0) or DELTA*k + DELTA/2 (bit 1). */
-    static double qim(double c, boolean bit, double delta) {
-        double offset = bit ? delta / 2 : 0;
-        return delta * Math.round((c - offset) / delta) + offset;
+    static double qim(double c, boolean bit) {
+        double offset = bit ? DELTA / 2 : 0;
+        return DELTA * Math.round((c - offset) / DELTA) + offset;
     }
 
     /** Soft decision in [-1, 1]: -1 on the bit-0 lattice, +1 on the bit-1 lattice. */
-    static double soft(double c, double delta) {
-        double r = c - delta * Math.floor(c / delta);
-        double distanceToZero = Math.min(r, delta - r);
-        return 4 * distanceToZero / delta - 1;
+    static double soft(double c) {
+        double r = c - DELTA * Math.floor(c / DELTA);
+        double distanceToZero = Math.min(r, DELTA - r);
+        return 4 * distanceToZero / DELTA - 1;
     }
 
     private static Optional<byte[]> decode(double[] sums) {
@@ -343,66 +339,24 @@ public class QimDctWatermarkEngine implements WatermarkEngine {
         }
     }
 
-    /** One watermark layer: tile geometry, keyed cell-to-bit map and the DCT basis used. */
-    static final class Layer {
-        final int tile;
-        final double delta;
-        final double[] rowWeights;
-        final double[] colWeights;
-        final int[] cellBit;
-        final boolean[] cellFlip;
+    /** Keyed block layout: which code bit each tile cell carries, and its bit flip. */
+    static final class Layout {
+        final int[] cellBit = new int[TILE * TILE];
+        final boolean[] cellFlip = new boolean[TILE * TILE];
 
-        private Layer(byte[] key, String label, int tile, int u, int v, double delta) {
-            this.tile = tile;
-            this.delta = delta;
-            this.rowWeights = Dct8.C[u].clone();
-            this.colWeights = Dct8.C[v].clone();
-            KeyStream stream = new KeyStream(key, "traceit/watermark/v1/" + label);
-            int cells = tile * tile;
-            int[] permutation = stream.permutation(cells);
-            this.cellBit = new int[cells];
-            for (int i = 0; i < cells; i++) {
+        Layout(byte[] key) {
+            KeyStream stream = new KeyStream(key, "traceit/watermark/v2/blocks");
+            int[] permutation = stream.permutation(TILE * TILE); // Fisher-Yates
+            for (int i = 0; i < permutation.length; i++) {
                 cellBit[permutation[i]] = i % Bch127.N;
             }
-            this.cellFlip = new boolean[cells];
-            for (int c = 0; c < cells; c++) {
+            for (int c = 0; c < cellFlip.length; c++) {
                 cellFlip[c] = stream.nextBoolean();
             }
         }
 
-        static Layer nativeLayer(byte[] key) {
-            return new Layer(key, "native", NATIVE_TILE, 2, 3, DELTA);
-        }
-
-        static Layer canonical(byte[] key) {
-            return new Layer(key, "canonical", CANONICAL_TILE, 3, 2, CANONICAL_DELTA);
-        }
-
         int cell(int bx, int by) {
-            return (by % tile) * tile + (bx % tile);
-        }
-
-        double coefficient(float[] plane, int stride, int x0, int y0) {
-            double s = 0;
-            for (int r = 0; r < 8; r++) {
-                double row = 0;
-                int base = (y0 + r) * stride + x0;
-                for (int c = 0; c < 8; c++) {
-                    row += colWeights[c] * plane[base + c];
-                }
-                s += rowWeights[r] * row;
-            }
-            return s;
-        }
-
-        void addBasis(float[] plane, int stride, int x0, int y0, double amount) {
-            for (int r = 0; r < 8; r++) {
-                int base = (y0 + r) * stride + x0;
-                double rowAmount = amount * rowWeights[r];
-                for (int c = 0; c < 8; c++) {
-                    plane[base + c] += (float) (rowAmount * colWeights[c]);
-                }
-            }
+            return (by % TILE) * TILE + (bx % TILE);
         }
     }
 }

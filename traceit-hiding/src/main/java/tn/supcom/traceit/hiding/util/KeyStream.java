@@ -1,13 +1,16 @@
 package tn.supcom.traceit.hiding.util;
 
+import javax.crypto.KDF;
 import javax.crypto.Mac;
+import javax.crypto.spec.HKDFParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 
 /**
- * Deterministic keyed pseudo-random stream: HMAC-SHA256(key, label || counter).
+ * Deterministic keyed pseudo-random stream: HMAC-SHA256(key, label || counter), i.e.
+ * HMAC in counter mode (HMAC-SHA256 is in the allowed list of SEC-CRYP-01).
  *
  * The same (key, label) always gives the same stream, which is what the embedder and the
  * blind extractor need to agree on the block permutation. Without the key the stream is
@@ -36,12 +39,22 @@ public final class KeyStream {
         this.label = label.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** HMAC-SHA256(key, label): an independent sub-key for one purpose. */
+    /**
+     * Independent 256-bit sub-key for one purpose: HKDF-SHA256 (RFC 5869) with the JDK 25
+     * {@code javax.crypto.KDF} API, as fixed by the cahier des charges (SEC-CRYP-04).
+     */
     public static byte[] subKey(byte[] key, String label) {
-        KeyStream s = new KeyStream(key, "subkey/" + label);
-        byte[] out = new byte[32];
-        s.nextBytes(out);
-        return out;
+        if (key == null || key.length < 16) {
+            throw new IllegalArgumentException("key must have at least 128 bits");
+        }
+        try {
+            KDF hkdf = KDF.getInstance("HKDF-SHA256");
+            return hkdf.deriveData(HKDFParameterSpec.ofExtract()
+                    .addIKM(key)
+                    .thenExpand(("traceit/" + label).getBytes(StandardCharsets.UTF_8), 32));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HKDF-SHA256 is not available", e);
+        }
     }
 
     public void nextBytes(byte[] out) {

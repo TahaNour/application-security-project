@@ -1,7 +1,9 @@
 package tn.supcom.traceit.bench;
 
 import tn.supcom.traceit.hiding.quality.ImageQuality;
+import tn.supcom.traceit.hiding.watermark.PerceptualHash;
 import tn.supcom.traceit.hiding.watermark.QimDctWatermarkEngine;
+import tn.supcom.traceit.hiding.watermark.Registration;
 import tn.supcom.traceit.hiding.watermark.WatermarkPayload;
 
 import java.awt.image.BufferedImage;
@@ -45,12 +47,18 @@ public final class BenchRunner {
 
     /** Result of one campaign. */
     public record Report(int images, int keys, double psnrMean, double psnrMin, double ssimMean, double ssimMin,
-                         Map<Attack, int[]> recovery, int falsePositives, int unmarkedTrials,
+                         Map<Attack, int[]> recovery, Map<Attack, int[]> phashMatch, int falsePositives, int unmarkedTrials,
                          double embedMillisMean, double embedMillisP95, double extractMillisMean,
                          double extractMillisP95) {
 
         public double rate(Attack attack) {
             int[] r = recovery.get(attack);
+            return (double) r[0] / r[1];
+        }
+
+        /** Share of attacked images whose original is found by pHash (distance <= 12). */
+        public double phashRate(Attack attack) {
+            int[] r = phashMatch.get(attack);
             return (double) r[0] / r[1];
         }
 
@@ -136,6 +144,7 @@ public final class BenchRunner {
         QimDctWatermarkEngine engine = new QimDctWatermarkEngine();
         Attack[] attacks = Attack.values();
         AtomicIntegerArray recovered = new AtomicIntegerArray(attacks.length);
+        AtomicIntegerArray phashFound = new AtomicIntegerArray(attacks.length);
         AtomicInteger falsePositives = new AtomicInteger();
         int trials = imageCount * keyCount;
         double[] psnr = new double[trials];
@@ -145,6 +154,9 @@ public final class BenchRunner {
 
         IntStream.range(0, imageCount).parallel().forEach(i -> {
             BufferedImage original = sources.get(i).get();
+            int width = original.getWidth();
+            int height = original.getHeight();
+            long originalHash = PerceptualHash.of(original);
             for (int k = 0; k < keyCount; k++) {
                 int t = i * keyCount + k;
                 byte[] key = key(k);
@@ -158,26 +170,34 @@ public final class BenchRunner {
 
                 for (int a = 0; a < attacks.length; a++) {
                     BufferedImage attacked = attacks[a].apply(marked, 31L * t + a);
+                    if (PerceptualHash.matches(originalHash, PerceptualHash.of(attacked))) {
+                        phashFound.incrementAndGet(a); // flux D step 2: the original is a candidate
+                    }
                     long s = System.nanoTime();
-                    Optional<byte[]> read = engine.extract(attacked, key);
+                    // flux D step 3-4: registration on the original's size, then reading
+                    Optional<byte[]> read = Registration.extract(engine, attacked, marked, key);
                     extractMillis.add((System.nanoTime() - s) / 1e6);
                     if (read.isPresent() && Arrays.equals(read.get(), payload)) {
                         recovered.incrementAndGet(a);
                     }
                 }
-                if (engine.extract(original, key).isPresent()) {
-                    falsePositives.incrementAndGet(); // the unmarked image must stay "undetermined"
+                // The unmarked image must stay "undetermined", even read with its marked
+                // version as reference (worst case of flux D).
+                if (Registration.extract(engine, original, marked, key).isPresent()) {
+                    falsePositives.incrementAndGet();
                 }
             }
         });
 
         Map<Attack, int[]> recovery = new EnumMap<>(Attack.class);
+        Map<Attack, int[]> phash = new EnumMap<>(Attack.class);
         for (int a = 0; a < attacks.length; a++) {
             recovery.put(attacks[a], new int[] {recovered.get(a), trials});
+            phash.put(attacks[a], new int[] {phashFound.get(a), trials});
         }
         double[] extract = extractMillis.stream().mapToDouble(Double::doubleValue).toArray();
         return new Report(imageCount, keyCount, mean(psnr), Arrays.stream(psnr).min().orElse(0),
-                mean(ssim), Arrays.stream(ssim).min().orElse(0), recovery, falsePositives.get(), trials,
+                mean(ssim), Arrays.stream(ssim).min().orElse(0), recovery, phash, falsePositives.get(), trials,
                 mean(embedMillis), percentile(embedMillis, 0.95), mean(extract), percentile(extract, 0.95));
     }
 
@@ -200,6 +220,9 @@ public final class BenchRunner {
         for (Attack a : Attack.values()) {
             csv.append(String.format(Locale.ROOT, "recovery_%s,%.4f,%.2f,%s%n", a.label(), r.rate(a), a.target(), r.rate(a) >= a.target()));
         }
+        for (Attack a : Attack.values()) {
+            csv.append(String.format(Locale.ROOT, "phash_candidate_%s,%.4f,,%n", a.label(), r.phashRate(a)));
+        }
         csv.append(String.format(Locale.ROOT, "false_positive_rate,%.4f,%.2f,%s%n", r.falsePositiveRate(),
                 FALSE_POSITIVE_TARGET, r.falsePositiveRate() <= FALSE_POSITIVE_TARGET));
         csv.append(String.format(Locale.ROOT, "embed_ms_mean,%.1f,,%n", r.embedMillisMean()));
@@ -218,8 +241,8 @@ public final class BenchRunner {
         Attack[] attacks = Attack.values();
         for (int a = 0; a < attacks.length; a++) {
             int[] c = r.recovery().get(attacks[a]);
-            json.append(String.format(Locale.ROOT, "    \"%s\": {\"recovered\": %d, \"trials\": %d, \"rate\": %.4f, \"target\": %.2f}%s%n",
-                    attacks[a].label(), c[0], c[1], r.rate(attacks[a]), attacks[a].target(), a < attacks.length - 1 ? "," : ""));
+            json.append(String.format(Locale.ROOT, "    \"%s\": {\"recovered\": %d, \"trials\": %d, \"rate\": %.4f, \"target\": %.2f, \"phashCandidateRate\": %.4f}%s%n",
+                    attacks[a].label(), c[0], c[1], r.rate(attacks[a]), attacks[a].target(), r.phashRate(attacks[a]), a < attacks.length - 1 ? "," : ""));
         }
         json.append("  },\n");
         json.append(String.format(Locale.ROOT, "  \"falsePositives\": {\"count\": %d, \"trials\": %d, \"rate\": %.4f, \"target\": %.2f},%n",
@@ -236,7 +259,8 @@ public final class BenchRunner {
         s.append(String.format(Locale.ROOT, "  PSNR mean %.2f dB (min %.2f, target >= %.0f)%n", r.psnrMean(), r.psnrMin(), PSNR_TARGET));
         s.append(String.format(Locale.ROOT, "  SSIM mean %.4f (min %.4f, target >= %.2f)%n", r.ssimMean(), r.ssimMin(), SSIM_TARGET));
         for (Attack a : Attack.values()) {
-            s.append(String.format(Locale.ROOT, "  %-13s %6.2f %% (target >= %.0f %%)%n", a.label(), 100 * r.rate(a), 100 * a.target()));
+            s.append(String.format(Locale.ROOT, "  %-13s %6.2f %% (target >= %.0f %%)   pHash candidate %6.2f %%%n",
+                    a.label(), 100 * r.rate(a), 100 * a.target(), 100 * r.phashRate(a)));
         }
         s.append(String.format(Locale.ROOT, "  false positives %d / %d (target <= %.0f %%)%n", r.falsePositives(), r.unmarkedTrials(), 100 * FALSE_POSITIVE_TARGET));
         s.append(String.format(Locale.ROOT, "  embed %.0f ms mean (p95 %.0f), extract %.0f ms mean (p95 %.0f)%n",

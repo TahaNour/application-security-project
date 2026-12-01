@@ -25,6 +25,19 @@ class UtilTest {
     }
 
     @Test
+    void subKeyIsHkdfSha256() throws Exception {
+        byte[] key = TestImages.key(7);
+        // RFC 5869 by hand: PRK = HMAC(salt = 32 zero bytes, IKM); OKM = HMAC(PRK, info || 0x01)
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(new byte[32], "HmacSHA256"));
+        byte[] prk = mac.doFinal(key);
+        mac.init(new javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"));
+        mac.update("traceit/seal/mac".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        mac.update((byte) 1);
+        assertArrayEquals(mac.doFinal(), KeyStream.subKey(key, "seal/mac"));
+    }
+
+    @Test
     void fisherYatesProducesAPermutation() {
         int[] p = new KeyStream(TestImages.key(3), "p").permutation(1000);
         int[] sorted = p.clone();
