@@ -23,6 +23,7 @@ import jakarta.security.enterprise.credential.UsernamePasswordCredential;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
+import jakarta.servlet.ServletException;
 
 import tn.supcom.traceit.crypto.CryptoService;
 import tn.supcom.traceit.api.filter.CsrfFilter;
@@ -62,6 +63,13 @@ public class TraceItAuthMechanism
     @Inject
     Instance<CryptoService> crypto;
 
+    // ==========================================
+    // STEP 116.1 - Inject AuditService wrapper
+    // ==========================================
+
+    @Inject
+    AuthAudit authAudit;
+
     private Argon2IdentityStore identityStore;
 
     private final LoginAttemptGuard attemptGuard =
@@ -95,6 +103,8 @@ public class TraceItAuthMechanism
         HttpSession session =
                 request.getSession(false);
 
+        // Check existing authentication state.
+
         if (session != null) {
 
             synchronized (session) {
@@ -111,14 +121,17 @@ public class TraceItAuthMechanism
 
                         session.invalidate();
 
-                        return problem(
+                        return denied(
                                 request, response, 401
                         );
                     }
 
+                    // Only the TOTP endpoint is allowed
+                    // during partial authentication.
+
                     if (!isTotpRequest(request)) {
 
-                        return problem(
+                        return denied(
                                 request, response, 401
                         );
                     }
@@ -135,7 +148,7 @@ public class TraceItAuthMechanism
                     if (!(credential instanceof
                             TotpCredential totp)) {
 
-                        return problem(
+                        return denied(
                                 request, response, 401
                         );
                     }
@@ -160,14 +173,14 @@ public class TraceItAuthMechanism
 
                     if (context.isAuthenticationRequest()) {
 
-                        return problem(
+                        return denied(
                                 request, response, 401
                         );
                     }
 
                     if (!accounts.isResolvable()) {
 
-                        return problem(
+                        return denied(
                                 request, response, 503
                         );
                     }
@@ -182,7 +195,7 @@ public class TraceItAuthMechanism
 
                         session.invalidate();
 
-                        return problem(
+                        return denied(
                                 request, response, 401
                         );
                     }
@@ -195,19 +208,27 @@ public class TraceItAuthMechanism
             }
         }
 
+        // Anonymous requests.
+
         if (!context.isAuthenticationRequest()) {
 
             if (context.isProtected()) {
 
-                return problem(request, response, 401);
+                return denied(
+                        request, response, 401
+                );
             }
 
             return context.doNothing();
         }
 
+        // Authentication must start through /auth/login.
+
         if (!isLoginRequest(request)) {
 
-            return problem(request, response, 401);
+            return denied(
+                    request, response, 401
+            );
         }
 
         Credential credential =
@@ -217,29 +238,39 @@ public class TraceItAuthMechanism
         if (!(credential instanceof
                 UsernamePasswordCredential login)) {
 
-            return problem(request, response, 401);
+            return denied(
+                    request, response, 401
+            );
         }
 
         if (!accounts.isResolvable()) {
 
-            return problem(request, response, 503);
+            return denied(
+                    request, response, 503
+            );
         }
 
-        // A pre-login CSRF session must already exist.
+        // A pre-login CSRF session must exist.
+
         if (session == null) {
 
-            return problem(request, response, 403);
+            return denied(
+                    request, response, 403
+            );
         }
 
         synchronized (session) {
 
             // Recheck state after acquiring the lock.
+
             if (session.getAttribute(PENDING_ATTRIBUTE) != null
                     || session.getAttribute(
                             AUTHENTICATED_ATTRIBUTE
                     ) != null) {
 
-                return problem(request, response, 401);
+                return denied(
+                        request, response, 401
+                );
             }
 
             return verifyPassword(
@@ -251,6 +282,10 @@ public class TraceItAuthMechanism
             );
         }
     }
+
+    // ==========================================
+    // PASSWORD VERIFICATION
+    // ==========================================
 
     private AuthenticationStatus verifyPassword(
             HttpServletRequest request,
@@ -267,11 +302,27 @@ public class TraceItAuthMechanism
                         () -> identityStore.validate(login)
                 );
 
+        // ==========================================
+        // STEP 116.3 - Audit account lockout
+        // ==========================================
+
+        if (attempt.lockCreated()) {
+
+            authAudit.failure(
+                    AuthAudit.Action.ACCOUNT_LOCKED,
+                    null,
+                    request.getRemoteAddr(),
+                    AuthAudit.correlationId(request)
+            );
+        }
+
         switch (attempt.outcome()) {
 
             case INVALID, LOCKED -> {
 
-                return problem(request, response, 401);
+                return denied(
+                        request, response, 401
+                );
             }
 
             case IP_LIMIT -> {
@@ -283,18 +334,25 @@ public class TraceItAuthMechanism
                         )
                 );
 
-                return problem(request, response, 429);
+                return denied(
+                        request, response, 429
+                );
             }
 
             case BUSY -> {
 
-                response.setHeader("Retry-After", "1");
+                response.setHeader(
+                        "Retry-After", "1"
+                );
 
-                return problem(request, response, 503);
+                return denied(
+                        request, response, 503
+                );
             }
 
             case VERIFIED -> {
-                // Continue below.
+
+                // Continue authentication.
             }
         }
 
@@ -303,14 +361,20 @@ public class TraceItAuthMechanism
                         .getCallerPrincipal().getName()
         );
 
-        var account = accounts.get().findById(userId);
+        var account =
+                accounts.get().findById(userId);
 
-        if (account.isEmpty() || !account.get().enabled()) {
+        if (account.isEmpty()
+                || !account.get().enabled()) {
 
-            return problem(request, response, 401);
+            return denied(
+                    request, response, 401
+            );
         }
 
         var profile = account.get();
+
+        // Accounts without mandatory MFA.
 
         if (!profile.mfaRequired()) {
 
@@ -324,11 +388,18 @@ public class TraceItAuthMechanism
             );
         }
 
+        // MFA accounts require an available
+        // cryptographic service and an enrolled secret.
+
         if (!crypto.isResolvable()
                 || profile.encryptedTotpSecret() == null) {
 
-            return problem(request, response, 503);
+            return denied(
+                    request, response, 503
+            );
         }
+
+        // Protect against session fixation.
 
         request.changeSessionId();
 
@@ -340,21 +411,34 @@ public class TraceItAuthMechanism
                 )
         );
 
-        String csrfToken = csrfToken(session, true);
+        // Rotate CSRF token.
+
+        String csrfToken =
+                csrfToken(session, true);
 
         writeJson(
                 response,
                 202,
                 "application/json",
                 Json.createObjectBuilder()
-                        .add("state", "PASSWORD_VERIFIED")
+                        .add(
+                                "state",
+                                "PASSWORD_VERIFIED"
+                        )
                         .add("mfaRequired", true)
                         .add("csrfToken", csrfToken)
                         .build()
         );
 
+        // Do not register an authenticated principal
+        // before successful MFA verification.
+
         return AuthenticationStatus.SEND_CONTINUE;
     }
+
+    // ==========================================
+    // TOTP VERIFICATION
+    // ==========================================
 
     private AuthenticationStatus verifyTotp(
             HttpServletRequest request,
@@ -368,7 +452,9 @@ public class TraceItAuthMechanism
         if (!accounts.isResolvable()
                 || !crypto.isResolvable()) {
 
-            return problem(request, response, 503);
+            return denied(
+                    request, response, 503
+            );
         }
 
         var account = accounts.get()
@@ -379,7 +465,9 @@ public class TraceItAuthMechanism
 
             session.invalidate();
 
-            return problem(request, response, 401);
+            return denied(
+                    request, response, 401
+            );
         }
 
         var profile = account.get();
@@ -389,7 +477,9 @@ public class TraceItAuthMechanism
 
         if (encrypted == null) {
 
-            return problem(request, response, 503);
+            return denied(
+                    request, response, 503
+            );
         }
 
         byte[] secret = null;
@@ -398,10 +488,14 @@ public class TraceItAuthMechanism
 
         try {
 
+            // Decrypt the TOTP secret.
+
             secret = crypto.get().decrypt(
                     encrypted,
                     "totp:" + pending.userId()
             );
+
+            // Verify TOTP and prevent replay.
 
             accepted = totpService.verify(
                     secret,
@@ -416,6 +510,8 @@ public class TraceItAuthMechanism
             );
 
         } finally {
+
+            // Remove the decrypted secret from memory.
 
             if (secret != null) {
 
@@ -441,14 +537,31 @@ public class TraceItAuthMechanism
                 );
             }
 
-            return problem(request, response, 401);
+            // ==========================================
+            // STEP 116.4 - Audit failed TOTP verification
+            // ==========================================
+
+            authAudit.failure(
+                    AuthAudit.Action.TOTP_FAILED,
+                    pending.userId(),
+                    request.getRemoteAddr(),
+                    AuthAudit.correlationId(request)
+            );
+
+            return denied(
+                    request, response, 401
+            );
         }
+
+        // Recheck expiration before full authentication.
 
         if (pending.isExpired(Instant.now())) {
 
             session.invalidate();
 
-            return problem(request, response, 401);
+            return denied(
+                    request, response, 401
+            );
         }
 
         return finishAuthentication(
@@ -461,6 +574,10 @@ public class TraceItAuthMechanism
         );
     }
 
+    // ==========================================
+    // COMPLETE AUTHENTICATION
+    // ==========================================
+
     private AuthenticationStatus finishAuthentication(
             HttpServletRequest request,
             HttpServletResponse response,
@@ -470,9 +587,17 @@ public class TraceItAuthMechanism
             boolean mfaVerified)
             throws AuthenticationException {
 
+        // Rotate session identifier.
+
         request.changeSessionId();
 
-        session.removeAttribute(PENDING_ATTRIBUTE);
+        // Remove intermediate authentication state.
+
+        session.removeAttribute(
+                PENDING_ATTRIBUTE
+        );
+
+        // Rotate CSRF token.
 
         csrfToken(session, true);
 
@@ -482,15 +607,57 @@ public class TraceItAuthMechanism
                         profile.roles()
                 );
 
+        // ==========================================
+        // STEP 116.5 - Audit successful authentication
+        // ==========================================
+
         if (status == AuthenticationStatus.SUCCESS) {
 
-            session.setAttribute(
-                    AUTHENTICATED_ATTRIBUTE,
-                    new SessionIdentity(
-                            profile.userId(),
-                            mfaVerified
-                    )
-            );
+            try {
+
+                UUID correlationId =
+                        AuthAudit.correlationId(request);
+
+                authAudit.success(
+                        AuthAudit.Action.LOGIN_SUCCESS,
+                        profile.userId(),
+                        request.getRemoteAddr(),
+                        correlationId
+                );
+
+                response.setHeader(
+                        "X-Correlation-Id",
+                        correlationId.toString()
+                );
+
+                session.setAttribute(
+                        AUTHENTICATED_ATTRIBUTE,
+                        new SessionIdentity(
+                                profile.userId(),
+                                mfaVerified
+                        )
+                );
+
+            } catch (RuntimeException e) {
+
+                // Fail closed if mandatory audit fails.
+
+                session.invalidate();
+
+                try {
+
+                    request.logout();
+
+                } catch (ServletException logoutError) {
+
+                    e.addSuppressed(logoutError);
+                }
+
+                throw new AuthenticationException(
+                        "Authentication audit failed",
+                        e
+                );
+            }
 
         } else {
 
@@ -500,15 +667,20 @@ public class TraceItAuthMechanism
         return status;
     }
 
+    // ==========================================
+    // CSRF TOKEN MANAGEMENT
+    // ==========================================
+
     static String csrfToken(
             HttpSession session,
             boolean rotate) {
 
         synchronized (session) {
 
-            Object existing = session.getAttribute(
-                    CsrfFilter.SESSION_ATTRIBUTE
-            );
+            Object existing =
+                    session.getAttribute(
+                            CsrfFilter.SESSION_ATTRIBUTE
+                    );
 
             if (!rotate
                     && existing instanceof String token) {
@@ -540,31 +712,92 @@ public class TraceItAuthMechanism
         }
     }
 
+    // ==========================================
+    // STEP 116.2 - Centralized security denial audit
+    // ==========================================
+
+    private AuthenticationStatus denied(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            int status)
+            throws AuthenticationException {
+
+        UUID correlationId =
+                AuthAudit.correlationId(request);
+
+        String ip = request.getRemoteAddr();
+
+        // Audit denied login requests.
+
+        if (isLoginRequest(request)) {
+
+            authAudit.failure(
+                    AuthAudit.Action.LOGIN_FAILED,
+                    null,
+                    ip,
+                    correlationId
+            );
+        }
+
+        // Audit unauthorized and forbidden requests.
+
+        if (status == 401 || status == 403) {
+
+            // Avoid duplicate audit events.
+
+            if (!Boolean.TRUE.equals(
+                    request.getAttribute(
+                            AuthAudit.DENIAL_AUDITED
+                    ))) {
+
+                authAudit.failure(
+                        AuthAudit.Action.ACCESS_DENIED,
+                        null,
+                        ip,
+                        correlationId
+                );
+
+                request.setAttribute(
+                        AuthAudit.DENIAL_AUDITED,
+                        true
+                );
+            }
+        }
+
+        return problem(
+                request,
+                response,
+                status
+        );
+    }
+
+    // ==========================================
+    // RFC 9457 ERROR RESPONSE
+    // ==========================================
+
     static AuthenticationStatus problem(
             HttpServletRequest request,
             HttpServletResponse response,
             int status)
             throws AuthenticationException {
 
-        Object existing = request.getAttribute(
-                "traceit.correlationId"
-        );
+        // ==========================================
+        // STEP 116.6 - Shared Correlation ID
+        // ==========================================
 
-        UUID correlationId = existing instanceof UUID uuid
-                ? uuid
-                : UUID.randomUUID();
-
-        request.setAttribute(
-                "traceit.correlationId",
-                correlationId
-        );
+        UUID correlationId =
+                AuthAudit.correlationId(request);
 
         String title = switch (status) {
 
             case 401 -> "Unauthorized";
+
             case 403 -> "Forbidden";
+
             case 429 -> "Too Many Requests";
+
             case 503 -> "Service Unavailable";
+
             default -> "Internal Server Error";
         };
 
@@ -600,6 +833,10 @@ public class TraceItAuthMechanism
         return AuthenticationStatus.SEND_FAILURE;
     }
 
+    // ==========================================
+    // JSON RESPONSE
+    // ==========================================
+
     static void writeJson(
             HttpServletResponse response,
             int status,
@@ -623,17 +860,24 @@ public class TraceItAuthMechanism
 
         try {
 
-            response.getWriter().write(body.toString());
+            response.getWriter().write(
+                    body.toString()
+            );
 
             response.flushBuffer();
 
         } catch (IOException e) {
 
             throw new AuthenticationException(
-                    "Authentication response failed", e
+                    "Authentication response failed",
+                    e
             );
         }
     }
+
+    // ==========================================
+    // ENDPOINT IDENTIFICATION
+    // ==========================================
 
     static boolean isLoginRequest(
             HttpServletRequest request) {

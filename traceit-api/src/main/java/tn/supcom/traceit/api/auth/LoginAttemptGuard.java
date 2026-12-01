@@ -57,12 +57,25 @@ public final class LoginAttemptGuard {
     }
 
     public record Result(
+        Outcome outcome,
+        CredentialValidationResult credential,
+        long retryAfterSeconds,
+        boolean lockCreated
+) {
+
+    public Result(
             Outcome outcome,
             CredentialValidationResult credential,
-            long retryAfterSeconds
-    ) {
-    }
+            long retryAfterSeconds) {
 
+        this(
+                outcome,
+                credential,
+                retryAfterSeconds,
+                false
+        );
+    }
+}
     private record AccountIp(
             String account,
             String ip
@@ -262,18 +275,33 @@ public final class LoginAttemptGuard {
 
             address.failures.addLast(now);
 
-            if (pair.failures >= MAX_PAIR_FAILURES) {
+            boolean lockCreated =
+        pair.failures >= MAX_PAIR_FAILURES;
 
-                pair.lockedUntil =
-                        now.plus(BLOCK_DURATION);
-            }
+        if (lockCreated) {
 
-            if (address.failures.size() >= MAX_IP_FAILURES) {
+            pair.lockedUntil =
+                    now.plus(BLOCK_DURATION);
+        }
 
-                return ipLimited(address, now);
-            }
+        if (address.failures.size() >= MAX_IP_FAILURES) {
 
-            return denied(Outcome.INVALID);
+            Result limited = ipLimited(address, now);
+
+            return new Result(
+                    Outcome.IP_LIMIT,
+                    null,
+                    limited.retryAfterSeconds(),
+                    lockCreated
+            );
+        }
+
+        return new Result(
+                Outcome.INVALID,
+                null,
+                0,
+                lockCreated
+        );
         }
     }
 
