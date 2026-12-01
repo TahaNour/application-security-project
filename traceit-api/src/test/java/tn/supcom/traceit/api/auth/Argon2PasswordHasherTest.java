@@ -1,6 +1,7 @@
 package tn.supcom.traceit.api.auth;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 import java.util.Arrays;
 import java.util.Base64;
@@ -110,7 +111,24 @@ class Argon2PasswordHasherTest {
         );
     }
 
+    /*
+     * Hardware-dependent benchmark.
+     *
+     * The roadmap requires a hashing duration
+     * between 150 and 500 milliseconds.
+     *
+     * Run explicitly with:
+     * -Dtraceit.argon2.benchmark=true
+     *
+     * Excluding this benchmark from default functional
+     * CI does not validate the performance requirement.
+     */
+
     @Test
+    @EnabledIfSystemProperty(
+            named = "traceit.argon2.benchmark",
+            matches = "true"
+    )
     void hashingDurationMeetsRoadmap() {
 
         // JVM warm-up.
@@ -149,4 +167,3 @@ class Argon2PasswordHasherTest {
         );
     }
 }
-
