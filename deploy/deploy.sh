@@ -7,7 +7,11 @@
 #      add-api.cli       -> adds the "api" virtual host bound to api-1.0.war
 # 2. Deploys traceit-api/target/api-1.0.war.
 #
-# Requirements: WildFly is running, JBOSS_HOME is set, `mvn -B verify` was run.
+# dev : developer machine or CI runner (WildFly on ports 80/443).
+# prod: run ON the server, from a release directory (see release.sh), so that the
+#       management console stays on 127.0.0.1. Requires PROD_DOMAIN.
+#
+# Requirements: WildFly is running, JBOSS_HOME is set, the WAR was built.
 set -euo pipefail
 
 ENV="${1:-}"
@@ -17,6 +21,9 @@ case "$ENV" in
 esac
 
 : "${JBOSS_HOME:?JBOSS_HOME is not set}"
+if [ "$ENV" = "prod" ]; then
+  : "${PROD_DOMAIN:?PROD_DOMAIN is not set (for example traceit.duckdns.org)}"
+fi
 CLI="$JBOSS_HOME/bin/jboss-cli.sh"
 [ -x "$CLI" ] || { echo "jboss-cli.sh not found in $JBOSS_HOME/bin" >&2; exit 1; }
 
@@ -24,6 +31,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$DIR")"
 # The file name must match api.name-api.version.war in add-api-<env>.properties.
 WAR="$ROOT/traceit-api/target/api-1.0.war"
+
 # Dev only: the SPA build output (frontend/dist) is not versioned, so create a
 # placeholder page when it is missing. The CLI scripts fail if the path does not exist.
 if [ "$ENV" = "dev" ] && [ ! -f "$ROOT/frontend/dist/index.html" ]; then
@@ -31,11 +39,10 @@ if [ "$ENV" = "dev" ] && [ ! -f "$ROOT/frontend/dist/index.html" ]; then
   echo '<h1>TraceIT</h1>' > "$ROOT/frontend/dist/index.html"
 fi
 
-# Dev: default connection (localhost:9990).
-# Prod: remote controller through an SSH tunnel, e.g. remote+https://localhost:9993
+# Default: local connection to the management interface (localhost:9990).
+# WILDFLY_CONTROLLER can override it, for example remote+https://localhost:9993 through an SSH tunnel.
 CONN=(--connect)
-if [ "$ENV" = "prod" ]; then
-  : "${WILDFLY_CONTROLLER:?set WILDFLY_CONTROLLER (e.g. remote+https://localhost:9993)}"
+if [ -n "${WILDFLY_CONTROLLER:-}" ]; then
   CONN=(--connect "--controller=$WILDFLY_CONTROLLER")
 fi
 
@@ -63,12 +70,12 @@ wait_until_running() {
 
 # render_props <prefix>
 # Copies deploy/<prefix>-<env>.properties to a temporary file, replacing
-# @PROJECT_ROOT@ with the real repository path (each team member has a
-# different home directory). Prints the path of the temporary file.
+# @PROJECT_ROOT@ with the repository (or release) path and @PROD_DOMAIN@ with
+# the production domain. Prints the path of the temporary file.
 render_props() {
   local src="$DIR/$1-$ENV.properties" dst="$TMP/$1-$ENV.properties"
   [ -f "$src" ] || { echo "properties file not found: $src" >&2; exit 1; }
-  sed "s|@PROJECT_ROOT@|$ROOT|g" "$src" > "$dst"
+  sed -e "s|@PROJECT_ROOT@|$ROOT|g" -e "s|@PROD_DOMAIN@|${PROD_DOMAIN:-}|g" "$src" > "$dst"
   echo "$dst"
 }
 

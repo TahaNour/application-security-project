@@ -1,18 +1,140 @@
-name: CI
+# CI/CD pipeline for TraceIT: one workflow, one visible graph.
+#
+#   build ----+
+#             +--> deploy-staging --> deploy-production (only when a server is configured)
+#   gitleaks -+
+#
+# build              compiles, runs the unit tests and uploads the WAR as an artifact.
+# gitleaks           scans the whole Git history for secrets.
+# deploy-staging     CD on a CLEAN machine: installs WildFly, applies the course scripts and
+#                    deploys the WAR with deploy/deploy.sh dev, then smoke-tests the result.
+#                    No secret and no server are needed, so it also runs on pull requests.
+# deploy-production  CD on the real server over SSH (deploy/release.sh, deploy/deploy.sh prod),
+#                    then smoke test and automatic rollback. Skipped until the repository
+#                    variable PROD_HOST is set. See docs/CD.md.
+#
+# The job names build and gitleaks are the status checks required by the branch
+# protection of main: do not rename them.
+name: CI-CD
+
 on: [push, pull_request]
+
+# Least privilege: the workflow token can only read the repository.
 permissions: { contents: read }
+
 jobs:
   build:
+    # Ubuntu 26.04 LTS is pinned explicitly instead of "ubuntu-latest".
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: '25', cache: maven }
+      - name: Show OS and tool versions (evidence for the tooling policy)
+        run: |
+          grep PRETTY_NAME /etc/os-release
+          java -version
+          mvn -v
       - run: mvn -B verify
+      - name: Keep the WAR for the deployment jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-war
+          path: traceit-api/target/api-1.0.war
+          if-no-files-found: error
+
   gitleaks:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0 }   # whole history: a deleted secret stays in old commits
       - uses: gitleaks/gitleaks-action@v3
         env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+
+  deploy-staging:
+    needs: [build, gitleaks]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '25' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: api-war
+          path: traceit-api/target
+      - name: Cache the WildFly archive
+        uses: actions/cache@v4
+        with:
+          path: ~/wildfly-cache
+          key: wildfly-cache-v42.0.0.Final
+      - name: Provision WildFly, a local CA and a TLS certificate on this clean machine
+        run: bash deploy/ci/provision-wildfly.sh
+        env:
+          # Pin the SHA-256 of wildfly-42.0.0.Final.zip here (see docs/CD.md); empty = not verified.
+          WILDFLY_SHA256: ''
+      - name: Deploy (the same script as on a developer machine)
+        run: bash deploy/deploy.sh dev
+      - name: Smoke test the deployed application
+        run: bash deploy/smoke-test.sh traceit.local "$CAROOT/rootCA.pem"
+      - name: Show the end of the WildFly log if something failed
+        if: failure()
+        run: |
+          tail -n 120 "$JBOSS_HOME/standalone/log/server.log" || true
+          tail -n 50 "$HOME/traceit-ci/wildfly.out" || true
+
+  deploy-production:
+    needs: [deploy-staging]
+    # Runs only for a push to main, and only once a production server is configured.
+    # PROD_HOST is a REPOSITORY variable (environment variables are not visible in this condition).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PROD_HOST != ''
+    runs-on: ubuntu-26.04
+    environment: production
+    concurrency: { group: production, cancel-in-progress: false }
+    env:
+      PROD_HOST: ${{ vars.PROD_HOST }}
+      PROD_USER: ${{ vars.PROD_USER }}
+      PROD_DOMAIN: ${{ vars.PROD_DOMAIN }}
+      PROD_JBOSS_HOME: ${{ vars.PROD_JBOSS_HOME || '/opt/wildfly' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: api-war
+          path: traceit-api/target
+      - name: Prepare SSH (dedicated deploy key, pinned host key)
+        env:
+          SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.PROD_SSH_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CONFIG
+          Host prod
+            HostName $PROD_HOST
+            User $PROD_USER
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          CONFIG
+      - name: Upload the release to the server
+        run: |
+          REL="/opt/traceit/releases/$GITHUB_SHA"
+          FRONT=""; if [ -d frontend/dist ]; then FRONT="frontend/dist"; fi
+          ssh prod "mkdir -p '$REL'"
+          tar -czf - deploy traceit-api/target/api-1.0.war $FRONT | ssh prod "tar -xzf - -C '$REL'"
+      - name: Activate the release (remember the previous one, switch, deploy)
+        id: activate
+        run: |
+          REL="/opt/traceit/releases/$GITHUB_SHA"
+          ssh prod "JBOSS_HOME='$PROD_JBOSS_HOME' PROD_DOMAIN='$PROD_DOMAIN' bash '$REL/deploy/release.sh'"
+      - name: Smoke test the public site (real certificate, no custom CA)
+        run: bash deploy/smoke-test.sh "$PROD_DOMAIN"
+      - name: Roll back automatically
+        if: failure() && steps.activate.outcome != 'skipped'
+        run: |
+          ssh prod "JBOSS_HOME='$PROD_JBOSS_HOME' PROD_DOMAIN='$PROD_DOMAIN' bash /opt/traceit/current/deploy/rollback.sh"
+      - name: Prune old releases (keep the 5 most recent)
+        if: success()
+        run: ssh prod "ls -1dt /opt/traceit/releases/* | tail -n +6 | xargs -r rm -rf"
