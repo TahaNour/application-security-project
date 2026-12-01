@@ -13,6 +13,7 @@
     <module>traceit-crypto</module>
     <module>traceit-hiding</module>
     <module>traceit-bench</module>
+    <module>traceit-audit</module>
     <module>traceit-api</module>
   </modules>
 

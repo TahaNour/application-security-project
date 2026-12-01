@@ -24,6 +24,12 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$DIR")"
 # The file name must match api.name-api.version.war in add-api-<env>.properties.
 WAR="$ROOT/traceit-api/target/api-1.0.war"
+# Dev only: the SPA build output (frontend/dist) is not versioned, so create a
+# placeholder page when it is missing. The CLI scripts fail if the path does not exist.
+if [ "$ENV" = "dev" ] && [ ! -f "$ROOT/frontend/dist/index.html" ]; then
+  mkdir -p "$ROOT/frontend/dist"
+  echo '<h1>TraceIT</h1>' > "$ROOT/frontend/dist/index.html"
+fi
 
 # Dev: default connection (localhost:9990).
 # Prod: remote controller through an SSH tunnel, e.g. remote+https://localhost:9993

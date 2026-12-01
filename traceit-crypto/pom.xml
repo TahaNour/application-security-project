@@ -11,4 +11,12 @@
   <artifactId>traceit-crypto</artifactId>
   <packaging>jar</packaging>
 
+  <dependencies>
+    <!-- CDI annotations only; the implementation is provided by WildFly. -->
+    <dependency>
+      <groupId>jakarta.platform</groupId>
+      <artifactId>jakarta.jakartaee-api</artifactId>
+    </dependency>
+  </dependencies>
+
 </project>
