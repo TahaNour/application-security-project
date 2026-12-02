@@ -36,7 +36,7 @@ This table is the honest state of the repository, not the target.
 | Hash-chained, append-only audit log in PostgreSQL | Planned |
 | Authentication (Argon2id, TOTP), per-object authorisation | Planned |
 | Encryption at rest, Elytron credential store | Planned |
-| Watermark engine (DCT 8x8 + QIM), signatures, robustness benchmark | Planned |
+| Image gate (anti-bomb), watermark engine (DCT 8x8 + QIM + BCH), Ed25519 signatures, robustness benchmark | Implemented and tested as libraries (member C, section 12); not yet wired into the REST API |
 | Frontend (React PWA) | Planned |
 
 ## 3. Architecture
@@ -64,8 +64,8 @@ Undertow picks the virtual host from the `Host` header, so one server and one ce
 |---|---|---|
 | `traceit-api` (war) | REST entry point, packaged as `api-1.0.war` with the module jars inside | B |
 | `traceit-crypto` (jar) | Contracts `CryptoService`, `SigningService`, `KeyService` and a temporary `DevKeyService` | B (A for `KeyService`, C for `SigningService`) |
-| `traceit-hiding` (jar) | Contract `WatermarkEngine` (watermark insertion and extraction) | C |
-| `traceit-bench` (jar) | Future robustness benchmark of the watermark | C |
+| `traceit-hiding` (jar) | Image gate, bulkhead, `WatermarkEngine` implementation (`QimDctWatermarkEngine`), pHash, registration, fragile seal, LSB-matching steganography | C |
+| `traceit-bench` (jar) | Robustness benchmark of the watermark (9 attacks) and Tardos simulation | C |
 | `traceit-audit` (jar) | `AuditEvent`, `AuditService`, `LogSanitizer`, temporary logging implementation | A |
 
 The interfaces are frozen contracts between the three members: each one codes against the others' interfaces, with temporary implementations until the real ones land.
@@ -99,7 +99,7 @@ ATTRIBUTION.md      use of AI tools and the checks made by the team
 | Argon2id passwords, TOTP, per-object access control (anti-IDOR) | SEC-AUTH, SEC-AUTZ | Planned |
 | AES-256-GCM at rest, keys in the Elytron credential store | SEC-CRYP | Planned |
 | Hash-chained append-only audit log, signed checkpoints | SEC-NREP, SEC-AUDT | Planned |
-| Ed25519 signed ownership certificates | SEC-MARK, SEC-NREP | Planned |
+| Ed25519 signed ownership certificates (JCS RFC 8785, offline verifier) | SEC-MARK, SEC-NREP | Done in `traceit-crypto`; wiring into the API planned |
 
 ## 5. Prerequisites
 
@@ -212,7 +212,7 @@ gitleaks -+
 
 ## 10. Known limits
 
-- No authentication, database, real audit chain, encryption at rest or watermark engine yet (see section 2).
+- No database, real audit chain or encryption at rest yet; the watermark and signature libraries are not yet called by the API (see section 2).
 - The production deployment job has not run against a real server: it needs a server, a domain and a certificate from a public authority.
 - The WildFly course scripts are used unmodified. `deploy/CHANGES.md` lists eight planned hardenings, among them the CORS wildcard combined with credentials, the missing CSP, and the exposed `Server` header.
 - `DevKeyService` keeps keys in memory and `LoggingAuditService` is not tamper-evident: both are temporary and will be replaced by the credential store and the hash-chained audit log.
@@ -224,9 +224,42 @@ gitleaks -+
 | Document | Content |
 |---|---|
 | `deploy/README.md` | Work log of the DevSecOps part: every step, the problems met and their fixes |
+| `traceit-hiding/README.md` | Work log of part C: image gate, watermark, signature, bench, measures, known limits |
 | `deploy/CHANGES.md` | Differences between the course scripts and ours, and the planned hardening |
 | `docs/CD.md` | Pipeline, production setup, demonstration |
 | `docs/TOOLS-VERSIONS.md` | Tool versions with the date of the last check |
 | `ATTRIBUTION.md` | AI tools used, scope, and the checks the team performed |
 
 AI tools were used on part of this project. The scope and the verifications done by the team are recorded in `ATTRIBUTION.md`.
+
+## 12. Work done by member
+
+### Member C – Chabchoub Taha Nour (roadmap v2, tasks C-S1.1 to C-S3.3)
+
+The full work log (design, measures, integration guide, known limits, concepts to explain at the defense) is in [traceit-hiding/README.md](traceit-hiding/README.md).
+
+| Task | What was built | Where |
+|---|---|---|
+| C-S1.1 | Anti-bomb image gate: 10 MiB read limit, magic bytes, dimensions read from the header before decoding (50 000² PNG refused with 413), PNG/JPEG structure walk, polyglots refused (415), metadata chunks removed, re-encoding | `traceit-hiding` › `sanitize` |
+| C-S1.2 | Bulkhead: global and per-tenant limits, immediate 503 when full, timeout, WildFly managed executors | `traceit-hiding` › `bulkhead` |
+| C-S1.3 | Quality metrics PSNR and SSIM | `traceit-hiding` › `quality` |
+| C-S2.1 | Robust invisible watermark: DCT 8×8 + QIM (Δ = 24, coefficient (2,3)), BCH(127,64) correcting 10 errors, CRC-16, keyed layout (HKDF + HMAC); blind reading; perceptual hash, registration and gain compensation for the verification flow; visible preview | `traceit-hiding` › `watermark` |
+| C-S2.2 | Ed25519 signature (RFC 8032 vectors), JSON canonicalization JCS (RFC 8785), ownership certificate, offline verifier using only the JDK | `traceit-crypto` › `signing`, [tools/verify-certificate](tools/verify-certificate) |
+| C-S3.1 | Robustness bench (9 attacks, PSNR/SSIM, false positives) and a weekly GitHub job | `traceit-bench`, `.github/workflows/bench.yml` |
+| C-S3.2 | Fragile LSB seal, fail-closed | `traceit-hiding` › `seal` |
+| C-S3.3 | Tardos fingerprint simulation (threshold choice), LSB-matching steganography with AES-256-GCM | `traceit-bench/tardos`, `traceit-hiding` › `stego` |
+
+**Measured results** (bench: 30 images × 10 keys, synthetic images):
+
+- Quality: PSNR mean 48.2 dB (min 46.8 dB), SSIM mean 0.987 (target 42 dB / 0.98).
+- Robustness: 100 % of watermarks recovered after JPEG 70–90, 20 % crop, resize 0.5 / 0.75 / 2.0, median filter, noise.
+- False positives: 0 out of 300 unmarked reads.
+- About 120 automated tests; no new runtime dependency (JDK + Jakarta EE API only).
+
+**Known limits and open team decisions** (section 11 of the work log):
+
+- Abuse story RA-01 in the order "reduced to 50 % then JPEG 70" is not recovered with the parameters fixed by SEC-MARK-01. The order "JPEG 70 then reduced" is recovered.
+- Tardos threshold: ε₁ = 10⁻³ per user wrongly accuses an innocent in about 9 % of campaigns; Z ≈ 150 (ε₁ per campaign) is proposed.
+- Still to do: `FingerprintEngine` (sprint 3), standalone steganography mode (with B's Argon2 service), wiring into `POST /visuals` and `POST /verify` with B.
+
+AI use for this part is declared in [ATTRIBUTION.md](ATTRIBUTION.md), section 3.1.

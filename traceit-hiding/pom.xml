@@ -11,4 +11,18 @@
   <artifactId>traceit-hiding</artifactId>
   <packaging>jar</packaging>
 
+  <!--
+    Owner: C. Image validation (anti-bomb), bulkhead, quality metrics, robust watermark
+    (DCT 8x8 + QIM + BCH), fragile LSB seal and LSB-matching steganography.
+    Only the JDK is used at run time (javax.imageio, javax.crypto): no third-party
+    image plugin can be loaded by the decoders (SEC-FICH-01).
+  -->
+  <dependencies>
+    <!-- CDI annotations only; the implementation is provided by WildFly. -->
+    <dependency>
+      <groupId>jakarta.platform</groupId>
+      <artifactId>jakarta.jakartaee-api</artifactId>
+    </dependency>
+  </dependencies>
+
 </project>
