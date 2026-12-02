@@ -69,7 +69,7 @@ The professor asked for Ubuntu with the latest security patches and for every to
 
    Java 26 and 27 appear in the list but are short-support feature releases, not LTS. The project targets Java 25 LTS (`maven.compiler.release=25`) and WildFly 42 recommends Java 25.
 3. **Tracking file** `docs/TOOLS-VERSIONS.md`: tool, installed version, release channel, check command, source, and the rules below.
-4. **Dependabot** `.github/dependabot.yml`: weekly update pull requests for Maven and GitHub Actions (npm and Docker will be added when those folders have content).
+4. **Dependabot** `.github/dependabot.yml`: weekly update pull requests for Maven and GitHub Actions .
 
 ### Rules written in `TOOLS-VERSIONS.md`
 
@@ -214,8 +214,6 @@ git add secret-test.txt
 git commit --no-verify -m "test: fake secret"
 git push -u origin test/fake-secret     # the gitleaks job must be red
 ```
-
-Use a random high-entropy string typed directly in the terminal; never write a realistic fake secret in a file that is committed to a real branch, including this README. Cleanup: delete the local and remote branch.
 
 ---
 
