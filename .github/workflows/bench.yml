@@ -29,7 +29,7 @@ jobs:
           java -cp traceit-bench/target/classes:traceit-hiding/target/classes \
                tn.supcom.traceit.bench.BenchRunner --images 30 --keys 10 \
                --out traceit-bench/target/bench --strict
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.13' }
       - name: Tardos reference simulation
         run: |
