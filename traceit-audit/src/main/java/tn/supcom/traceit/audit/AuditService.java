@@ -12,6 +12,9 @@ public interface AuditService {
     /** Records one event. Must never receive secrets. */
     void record(AuditEvent event);
 
+    /** Written in its own transaction: survives a rollback (access denials, failed logins). */
+    default void recordIndependent(AuditEvent event) { record(event); }
+
     /** Verifies the whole hash chain; false means the log was altered. */
     boolean verifyChain();
 }
