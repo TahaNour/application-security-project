@@ -12,10 +12,38 @@
   <packaging>jar</packaging>
 
   <dependencies>
-    <!-- CDI annotations only; the implementation is provided by WildFly. -->
+    <!-- CDI, JTA, concurrency annotations only; the implementation is provided by WildFly. -->
     <dependency>
       <groupId>jakarta.platform</groupId>
       <artifactId>jakarta.jakartaee-api</artifactId>
+      <scope>provided</scope>
+    </dependency>
+
+    <!-- Test only: real PostgreSQL integration tests (AuditChainIT). -->
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <version>42.7.15</version>
+      <scope>test</scope>
     </dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <!-- Surefire runs *Test; failsafe runs *IT (AuditChainIT) during mvn verify. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>
