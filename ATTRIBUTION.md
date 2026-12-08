@@ -61,3 +61,4 @@ En inscrivant votre nom ci-dessous dans le commit de validation, vous signez él
 * **[Chabchoub Taha Nour]** : [Engagé / 11/11/22026]
 * **[Chtourou Wajd]** : [Engagée / 11/112026]
 | 08/12/2026 | traceit-audit: AuditService.recordIndependent | Claude | Wording of the default method and its Javadoc | Existing AuditContractTest still passes, change reviewed by hand | wajd |
+| 08/12/2026 | traceit-audit: HashChain, HashChainTest | Claude | Canonical encoding and first draft of the tests | Read line by line, 8 unit tests incl. field-boundary, microsecond and IP cases, re-derived the encoding by hand | wajd |
