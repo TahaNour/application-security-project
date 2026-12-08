@@ -63,7 +63,7 @@ jobs:
           name: api-war
           path: traceit-api/target
       - name: Cache the WildFly archive
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/wildfly-cache
           key: wildfly-cache-v42.0.0.Final
